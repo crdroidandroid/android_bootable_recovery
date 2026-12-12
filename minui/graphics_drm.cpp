@@ -16,10 +16,12 @@
 
 #include "graphics_drm.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -145,12 +147,14 @@ std::unique_ptr<GRSurfaceDrm> GRSurfaceDrm::Create(int drm_fd, int width, int he
 
 void MinuiBackendDrm::DrmDisableCrtc(int drm_fd, drmModeCrtc* crtc) {
   if (crtc) {
-    drmModeSetCrtc(drm_fd, crtc->crtc_id,
-                   0,         // fb_id
-                   0, 0,      // x,y
-                   nullptr,   // connectors
-                   0,         // connector_count
-                   nullptr);  // mode
+    if (drmModeSetCrtc(drm_fd, crtc->crtc_id,
+                       0,        // fb_id
+                       0, 0,     // x,y
+                       nullptr,  // connectors
+                       0,        // connector_count
+                       nullptr) != 0) {
+      fprintf(stderr, "Failed to disable CRTC %u: %s\n", crtc->crtc_id, strerror(errno));
+    }
   }
 }
 
@@ -160,7 +164,8 @@ bool MinuiBackendDrm::DrmEnableCrtc(int drm_fd, drmModeCrtc* crtc,
   if (drmModeSetCrtc(drm_fd, crtc->crtc_id, surface->fb_id, 0, 0,  // x,y
                      connector_id, 1,                              // connector_count
                      &crtc->mode) != 0) {
-    fprintf(stderr, "Failed to drmModeSetCrtc(%d)\n", *connector_id);
+    fprintf(stderr, "Failed to enable connector %u on CRTC %u with FB %u: %s\n", *connector_id,
+            crtc->crtc_id, surface->fb_id, strerror(errno));
     return false;
   }
 
@@ -401,15 +406,50 @@ GRSurface* MinuiBackendDrm::Init() {
     }
   }
 
+  // Detach the inherited pipelines first so enabling a black frame below performs
+  // a full modeset even when the selected mode matches the bootloader's mode.
   DisableNonMainCrtcs(drm_fd, res, drm[DRM_MAIN].monitor_crtc);
 
-  drmModeFreeResources(res);
-
-  // We will likely encounter errors in the backend functions (i.e. Flip) if EnableCrtc fails.
-  if (!DrmEnableCrtc(drm_fd, drm[DRM_MAIN].monitor_crtc, drm[DRM_MAIN].GRSurfaceDrms[1],
-                     &drm[DRM_MAIN].monitor_connector->connector_id)) {
+  // Complete the primary handoff first. A secondary CRTC's legacy primary plane
+  // may still be reserved by the primary display's bootloader splash until then.
+  auto& primary = drm[DRM_MAIN];
+  auto& primary_surface = primary.GRSurfaceDrms[1];
+  memset(primary_surface->data(), 0, primary_surface->row_bytes * primary_surface->height);
+  if (!DrmEnableCrtc(drm_fd, primary.monitor_crtc, primary_surface,
+                     &primary.monitor_connector->connector_id)) {
+    drmModeFreeResources(res);
     return nullptr;
   }
+  printf("Primary black-frame modeset completed: connector %u, CRTC %u\n",
+         primary.monitor_connector->connector_id, primary.monitor_crtc->crtc_id);
+
+  // Use the discovery snapshots to hand off splash only on previously routed DSI panels.
+  // Some drivers skip panel-off commands until continuous splash has been handed off.
+  for (int i = DRM_SEC; i < DRM_MAX; i++) {
+    auto& display = drm[i];
+    if (!display.monitor_connector || !display.monitor_crtc ||
+        display.monitor_connector->connector_type != DRM_MODE_CONNECTOR_DSI ||
+        !display.monitor_connector->encoder_id || !display.monitor_crtc->mode_valid ||
+        display.monitor_crtc->crtc_id == drm[DRM_MAIN].monitor_crtc->crtc_id) {
+      continue;
+    }
+
+    auto& surface = display.GRSurfaceDrms[0];
+    memset(surface->data(), 0, surface->row_bytes * surface->height);
+    // drmModeSetCrtc is synchronous: finish the black-frame handoff before shutdown.
+    if (!DrmEnableCrtc(drm_fd, display.monitor_crtc, surface,
+                       &display.monitor_connector->connector_id)) {
+      fprintf(stderr,
+              "Failed to hand off splash on secondary connector %u; attempting shutdown anyway\n",
+              display.monitor_connector->connector_id);
+    } else {
+      printf("Secondary black-frame modeset completed: connector %u, CRTC %u\n",
+             display.monitor_connector->connector_id, display.monitor_crtc->crtc_id);
+    }
+    DrmDisableCrtc(drm_fd, display.monitor_crtc);
+  }
+
+  drmModeFreeResources(res);
 
   return drm[DRM_MAIN].GRSurfaceDrms[0].get();
 }
